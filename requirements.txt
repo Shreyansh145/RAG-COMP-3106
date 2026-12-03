@@ -1,0 +1,7 @@
+google-genai
+python-dotenv
+pytest
+fastapi
+httpx
+uvicorn
+pypdf
