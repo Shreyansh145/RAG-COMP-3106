@@ -1,3 +1,4 @@
+# Python package dependencies will be listed here.
 google-genai
 python-dotenv
 pytest
