@@ -6,3 +6,7 @@ fastapi
 httpx
 uvicorn
 pypdf
+python-docx
+chromadb
+sentence-transformers
+rank-bm25
