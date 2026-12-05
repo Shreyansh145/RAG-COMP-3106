@@ -2,13 +2,35 @@
 
 Abstention-aware retrieval-augmented question answering over user documents (COMP 3106, Group 69).
 
-## Setup
+## Run AskMyDocs on Windows
 
-```bash
-pip install -r requirements.txt
+From the repository root in PowerShell, create a local environment and install the UI and backend dependencies.
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python -m pip install -r requirements.txt
 ```
 
-The first run downloads the `all-MiniLM-L6-v2` embedding model (~90 MB) from Hugging Face.
+Set `GEMINI_API_KEY` in the project's local `.env` file. The backend sends the question and retrieved passages to Gemini to generate the cited answer. You can set `MODEL_NAME` to choose a Gemini model available to your key. Leave `RAG_DEMO_MODE` unset or set it to `0` to use indexed documents.
+
+In the first terminal, index the bundled PDF and start the API. The first indexing run downloads the `all-MiniLM-L6-v2` embedding model from Hugging Face. Later runs reuse the model and the local `.chroma/` index.
+
+```powershell
+.\.venv\Scripts\python -m rag.ingestion demo_library_policy.pdf --doc-id library-policy
+.\.venv\Scripts\python -m uvicorn rag.api:app --port 8000
+```
+
+In a second terminal at the repository root, start the UI.
+
+```powershell
+.\.venv\Scripts\python -m streamlit run rag/app.py
+```
+
+Open [AskMyDocs](http://localhost:8501), select `demo_library_policy.pdf`, and ask “What is the late fee for an overdue book?” The policy gives **$2 per day on page 2**. Expand the source citations to check the answer. The [local API docs](http://127.0.0.1:8000/docs) also let you try `GET /documents` and `POST /ask`.
+
+To use your own PDF, open **Documents** in the sidebar, choose a file under **Upload a PDF**, and click **Add PDF**. The app indexes the file and selects it for questions. For DOCX or TXT, use the ingestion command with the file path and omit `--doc-id library-policy`. To run the example with sample passages, use `python -m rag.main` from the repository root.
+
+Use **New chat** in the sidebar to start another conversation. **Chat history** restores the selected document, messages, and citations. Open the same app address in another tab to work in two chats at once. Transcripts are stored locally in `.chat_history/`. A random identifier in browser storage connects your browser profile to its chats.
 
 ## Document processing and retrieval (`rag/ingestion.py`, `rag/retriever.py`)
 

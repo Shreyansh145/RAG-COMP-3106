@@ -171,7 +171,7 @@ def test_upload_of_unsupported_type_is_rejected(retriever):
 
 
 def test_demo_pdf_indexed_as_library_policy_works_through_ask_endpoint(retriever, monkeypatch):
-    """Once rag.api uses rag.retriever.retrieve_chunks, the demo ID still works."""
+    """Exercise document discovery and /ask through the real API wiring."""
     from pathlib import Path
     from unittest.mock import patch
 
@@ -183,12 +183,22 @@ def test_demo_pdf_indexed_as_library_policy_works_through_ask_endpoint(retriever
     pdf = Path(__file__).resolve().parent.parent / "demo_library_policy.pdf"
     retriever.add_chunks(load_document(pdf, doc_id="library-policy"))
     monkeypatch.setattr(retriever_module, "_default_retriever", retriever)
+    monkeypatch.delenv("RAG_DEMO_MODE", raising=False)
 
-    with (
-        patch("rag.api.retrieve_chunks", side_effect=retriever_module.retrieve_chunks),
-        patch("rag.pipeline.call_llm", return_value="The late fee is $2 per day [1]."),
-    ):
+    with patch("rag.pipeline.call_llm", return_value="The late fee is $2 per day [1]."):
         with TestClient(app) as client:
+            listed = client.get("/documents")
+            assert listed.status_code == 200
+            assert [doc["doc_id"] for doc in listed.json()] == ["library-policy"]
+            upload = client.post("/documents", files={"file": ("My handbook.pdf", pdf.read_bytes(), "application/pdf")})
+            assert upload.status_code == 200
+            uploaded_id = upload.json()["doc_id"]
+            assert uploaded_id != "library-policy"
+            assert uploaded_id in [doc["doc_id"] for doc in client.get("/documents").json()]
+            answer = client.post("/ask", json={"question": "What is the late fee per day?", "document_id": uploaded_id})
+            assert answer.json()["sources"] == [{"id": 1, "source": "My handbook.pdf", "page": 2}]
+            missing = client.post("/ask", json={"question": "Late fee?", "document_id": "other"})
+            assert missing.status_code == 404
             response = client.post(
                 "/ask",
                 json={"question": "What is the late fee per day?", "document_id": "library-policy"},

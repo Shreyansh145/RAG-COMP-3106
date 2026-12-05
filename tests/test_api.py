@@ -99,6 +99,18 @@ def test_gemini_timeout_returns_504(monkeypatch):
 
     assert response.status_code == 504
     assert response.json()["detail"] == "Answer generation timed out. Please try again."
+
+
+def test_missing_key_explains_how_to_enable_answers(monkeypatch):
+    monkeypatch.setenv("RAG_DEMO_MODE", "1")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+
+    with TestClient(app) as client:
+        response = client.post("/ask", json={"question": "Late fee?", "document_id": "library-policy"})
+
+    assert response.status_code == 503
+    assert "GEMINI_API_KEY" in response.json()["detail"]
     
 def test_gemini_is_unavailable_returns_503(monkeypatch):
     monkeypatch.setenv("RAG_DEMO_MODE", "1")

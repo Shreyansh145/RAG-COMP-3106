@@ -1,22 +1,27 @@
 import os
-from dotenv import load_dotenv
+
 from google import genai
 from google.genai import types
 
-load_dotenv()
+from rag.config import MAX_OUTPUT_TOKENS, MODEL_NAME, TEMPERATURE
 
 
+class MissingGeminiKey(RuntimeError):
+    pass
 
 
 def call_llm(system_prompt, user_prompt):
-    client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+    api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+    if not api_key:
+        raise MissingGeminiKey("Set GEMINI_API_KEY in the backend .env file and restart FastAPI.")
+    client = genai.Client(api_key=api_key)
     response = client.models.generate_content(
-        model="gemini-3.1-flash-lite",
+        model=MODEL_NAME,
         contents=user_prompt,
         config=types.GenerateContentConfig(
             system_instruction=system_prompt,
-            temperature=0,
-            max_output_tokens=1024
+            temperature=TEMPERATURE,
+            max_output_tokens=MAX_OUTPUT_TOKENS
         )
     )
 

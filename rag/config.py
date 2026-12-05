@@ -5,7 +5,7 @@ load_dotenv()
 
 MODEL_NAME = os.getenv(
     "MODEL_NAME",
-    "gemini-3.7-flash"
+    "gemini-3.1-flash-lite"
 )
 
 TEMPERATURE = 0

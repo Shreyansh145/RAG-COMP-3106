@@ -1,8 +1,9 @@
-# Python package dependencies will be listed here.
+streamlit>=1.51
 google-genai
 python-dotenv
 pytest
 fastapi
+python-multipart
 httpx
 uvicorn
 pypdf
