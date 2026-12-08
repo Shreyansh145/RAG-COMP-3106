@@ -92,3 +92,29 @@ To check the whole pipeline with the real model (and get indexing/latency number
 ```bash
 python scripts/check_retrieval.py
 ```
+
+## Evaluation on QASPER (`evaluation/`)
+
+Reproduces the experiments in the report on fixed-seed samples of QASPER v0.3
+(100 test, 100 dev and 150 train papers, seed 3106):
+
+```powershell
+.\.venv\Scripts\python -m evaluation.run_eval --download                    # retrieval + abstention (~15 min)
+.\.venv\Scripts\python -m evaluation.run_eval --generate 100 --baselines     # + Gemini answers (needs GEMINI_API_KEY)
+```
+
+- **Retrieval:** Recall@1/3/5 and MRR@10 of gold evidence for BM25, dense and hybrid search with
+  fixed and paragraph chunking. A chunk counts as relevant when it covers at least half of a gold
+  evidence paragraph; figure/table evidence and evidence not found in the text are logged and excluded.
+  The configuration used downstream is selected on dev by Recall@3.
+- **Abstention:** a threshold on the top dense similarity and a logistic-regression classifier
+  (top score, top-1/top-2 gap, mean of top 3, top BM25 score) fit on train. Thresholds are tuned on
+  dev only; precision/recall/F1 for unanswerable questions, AUROC, false abstentions, unsupported
+  answers and risk-coverage curves are reported on test.
+- **Answers (optional):** token F1 against the QASPER references, prompt-only vs combined abstention,
+  and with `--baselines` a no-retrieval and a 1-passage baseline. Gemini calls are cached in
+  `results/generation_cache.jsonl`, so an interrupted run resumes where it stopped.
+
+Results are written to `results/` (`summary.md`, `metrics.json`, per-question CSVs,
+`risk_coverage.png`, `examples.md`, and `faithfulness_sheet.csv` for the two-person
+faithfulness check).
