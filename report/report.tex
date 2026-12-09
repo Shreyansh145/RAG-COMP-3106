@@ -1,0 +1,513 @@
+% AskMyDocs -- COMP 3106 final report, Group 69
+% Build from this folder:  pdflatex report.tex  (run twice)
+% QASPER numbers come from ../results/report_numbers.tex, written by
+%   python -m evaluation.run_eval            (or: python -m evaluation.report_numbers)
+% Any value not yet measured prints as a red ??.
+
+\documentclass[11pt,letterpaper]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{mathptmx}
+\usepackage{microtype}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta}
+\usepackage{enumitem}
+\usepackage[font=small,labelfont=bf,skip=4pt]{caption}
+\usepackage[hidelinks]{hyperref}
+\usepackage{url}
+
+\setlist{itemsep=1pt,topsep=3pt,parsep=0pt}
+\setlength{\parskip}{3pt}
+\graphicspath{{../results/}}
+
+% ---- measured values ----------------------------------------------------
+\InputIfFileExists{../results/report_numbers.tex}{}{}
+\newcommand{\res}[1]{\ifcsname res@#1\endcsname\csname res@#1\endcsname\else\textcolor{red}{\textbf{??}}\fi}
+% Text to write once the QASPER numbers are in:
+\newcommand{\pending}[1]{\textcolor{red}{[#1]}}
+
+\newcommand{\repo}{\url{https://github.com/Shreyansh145/RAG-COMP-3106}}
+
+\begin{document}
+
+% ===========================================================================
+\begin{center}
+{\LARGE\bfseries AskMyDocs: Abstention-Aware Retrieval-Augmented\\[2pt] Question Answering over User Documents}\\[8pt]
+{\large COMP 3106A: Introduction to Artificial Intelligence, Fall 2026}\\[2pt]
+Final project report \textbullet{} Group 69\\[6pt]
+\begin{tabular}{lll}
+Prit Kanani (101325314) & Mahir Patel (101309635) & Shreyansh Patel (101237462)
+\end{tabular}\\[4pt]
+Implementation: \repo
+\end{center}
+
+\section*{Statement of contributions}
+All three members made a significant and approximately equal contribution to the project.
+\begin{itemize}
+  \item \textbf{Prit Kanani} -- document processing (PDF/DOCX/TXT extraction, header and footer removal,
+  fixed and paragraph-aware chunking, stable passage IDs), retrieval (MiniLM embeddings in ChromaDB, BM25,
+  reciprocal rank fusion), the QASPER evaluation harness, and the ingestion, retrieval and evaluation tests.
+  \item \textbf{Shreyansh Patel} -- answer generation (Gemini prompting, citation validation and fallback
+  abstention), the FastAPI backend (\texttt{/ask}, \texttt{/documents}, error handling), chat-history storage,
+  integration of all components, and the API and pipeline tests.
+  \item \textbf{Mahir Patel} -- the Streamlit interface: document upload and selection, the chat view,
+  citation display with file name and page, insufficient-evidence warnings, and restoring saved conversations.
+\end{itemize}
+
+% ===========================================================================
+\section{Introduction}
+
+\subsection{Background and motivation}
+Large language models (LLMs) write fluent answers, but they also produce statements that their sources do not
+support, a failure usually called hallucination~\cite{ji2023survey}. The risk is highest when a user asks about a
+private or unfamiliar document that the model never saw during training. Retrieval-augmented generation (RAG)
+reduces this risk by first retrieving passages from the user's documents and then asking the model to answer from
+those passages~\cite{lewis2020rag}. RAG does not remove the problem: if retrieval misses the right passage, or the
+documents do not contain the answer, the model may still answer confidently from irrelevant
+context~\cite{shi2023distracted}.
+
+A trustworthy document assistant therefore needs two abilities. It must point to the exact passage behind each
+claim, so that the user can check it, and it must recognize when the evidence is insufficient and say so instead of
+guessing. The second ability, \emph{abstention}, is the focus of this project.
+
+\subsection{Objectives}
+We built \textbf{AskMyDocs}, an application in which a user uploads PDF, DOCX or TXT files and asks questions in
+natural language. The system returns an answer with numbered citations to page-level passages, or abstains with
+an explicit ``insufficient evidence'' message. Our objectives were to:
+\begin{enumerate}
+  \item build a reproducible pipeline for document ingestion, retrieval and citation-grounded answering;
+  \item compare sparse, dense and hybrid retrieval and two chunking strategies under controlled conditions;
+  \item evaluate methods for deciding when a question is not supported by the retrieved evidence;
+  \item measure accuracy, reliability and runtime on consumer hardware.
+\end{enumerate}
+The central research question is whether checking the retrieved evidence before answering reduces unsupported
+answers while still answering a useful share of questions.
+
+\subsection{Related prior work}
+\textbf{Retrieval-augmented generation.} Lewis et al.~\cite{lewis2020rag} combined a dense retriever with a
+sequence-to-sequence generator and showed that retrieved passages improve factual accuracy on knowledge-intensive
+tasks. Shi et al.~\cite{shi2023distracted} showed that LLM accuracy drops sharply when irrelevant context is added,
+which motivates checking the evidence before answering. Self-RAG~\cite{asai2024selfrag} trains a model to decide
+when to retrieve and to critique its own output; it requires fine-tuning, whereas our approach works with any
+off-the-shelf LLM.
+
+\textbf{Sparse, dense and hybrid retrieval.} BM25 ranks passages by term frequency and inverse document
+frequency~\cite{robertson2009bm25} and remains a strong baseline. Dense retrievers embed questions and passages as
+vectors: DPR~\cite{karpukhin2020dpr} trains a dual encoder for open-domain QA, and
+Sentence-BERT~\cite{reimers2019sbert} produces sentence embeddings compared by cosine similarity. We use
+all-MiniLM-L6-v2, a small model distilled with MiniLM~\cite{wang2020minilm} and trained with the Sentence-BERT
+recipe, because it runs quickly on a laptop CPU. BEIR~\cite{thakur2021beir} showed that dense retrievers often fail
+to beat BM25 outside their training domain, so we compare both on scientific papers. Reciprocal rank
+fusion~\cite{cormack2009rrf} combines rankings without training.
+
+\textbf{Unanswerable questions and selective prediction.} SQuAD~2.0~\cite{rajpurkar2018squad2} added unanswerable
+questions to reading comprehension and showed that models struggle to recognize them. Selective prediction lets a
+model abstain when its confidence is low and evaluates the trade-off with risk--coverage
+curves~\cite{geifman2017selective}. Kamath et al.~\cite{kamath2020selective} showed that a calibrator trained on
+features of a QA model's behaviour abstains better than the model's own probabilities. Feng et
+al.~\cite{feng2024abstain} studied LLM abstention through prompting and multi-model collaboration. Our
+logistic-regression abstainer follows the calibrator idea of~\cite{kamath2020selective} but uses only retrieval
+scores, so it needs no access to the LLM's internals.
+
+\textbf{Citations and QASPER.} ALCE~\cite{gao2023alce} evaluates whether LLM answers are supported by the passages
+they cite and found that even strong models often lack full citation support. QASPER~\cite{dasigi2021qasper}
+contains questions about NLP papers written by readers who saw only the title and abstract, with gold evidence
+paragraphs and realistic unanswerable cases, which suits our goal. We do not propose abstention as a new idea; we
+measure when retrieval-based abstention helps in a citation-grounded system across three retrieval methods and two
+chunking strategies, with every threshold tuned on validation data only.
+
+% ===========================================================================
+\section{Methods}
+
+\subsection{System overview}
+AskMyDocs has five stages (Figure~\ref{fig:arch}): ingestion, indexing, retrieval, answer generation with citation
+checking, and abstention. A Streamlit interface sends uploads and questions to a FastAPI backend, which runs the
+stages and returns either a cited answer or an abstention. Chat history is stored locally in SQLite.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw=black!55, rounded corners=3pt, align=center, minimum width=2.55cm, minimum height=1.15cm,
+              font=\footnotesize, inner sep=2pt},
+  gate/.style={box, draw=blue!70!black, dashed, thick, fill=blue!6},
+  endbox/.style={box, minimum height=0.75cm},
+  arr/.style={-{Stealth[length=2mm]}, draw=black!55},
+  lbl/.style={font=\scriptsize, text=black!65},
+  node distance=0.42cm]
+  \node[box] (up) {\textbf{Upload}\\PDF, DOCX, TXT};
+  \node[box, right=of up] (ing) {\textbf{Ingestion}\\clean, rebuild\\and chunk text};
+  \node[box, right=of ing] (idx) {\textbf{Index}\\MiniLM vectors\\ChromaDB + BM25};
+  \node[box, below=0.8cm of up] (q) {\textbf{Question}\\typed in chat};
+  \node[box, right=of q] (ret) {\textbf{Retrieval}\\dense, BM25 or\\hybrid (RRF)};
+  \node[gate, right=of ret] (gate) {\textbf{Score gate}\\top score or LR\\tested offline};
+  \node[box, right=of gate] (gen) {\textbf{Gemini answer}\\cites [1] to [$k$]\\temperature 0};
+  \node[box, right=of gen] (ver) {\textbf{Verify cites}\\drop answers\\without a cite};
+  \node[endbox, below=1.05cm of gate, xshift=1.5cm, minimum width=5.4cm] (ins) {\textbf{Insufficient evidence}};
+  \node[endbox, below=1.05cm of ver] (ans) {\textbf{Cited answer}};
+  \draw[arr] (up) -- (ing); \draw[arr] (ing) -- (idx);
+  \draw[arr] (idx.south) -- ++(0,-0.28) -| (ret.north);
+  \draw[arr] (q) -- (ret); \draw[arr] (ret) -- (gate); \draw[arr] (gate) -- (gen); \draw[arr] (gen) -- (ver);
+  \draw[arr] (gate.south) -- node[lbl, right] {low score} (gate.south |- ins.north);
+  \draw[arr] ([xshift=-0.6cm]ver.south) -- ++(0,-0.4) -| node[lbl, pos=0.25, below] {no valid cite} ([xshift=1.9cm]ins.north);
+  \draw[arr] ([xshift=0.4cm]ver.south) -- node[lbl, right] {cited} ([xshift=0.4cm]ans.north);
+\end{tikzpicture}
+\caption{AskMyDocs architecture: indexing path (top), question path (middle), outcomes (bottom). The score gate
+(dashed) is evaluated offline in this report; the deployed application abstains through the prompt and the citation
+check, which also catches the model's own ``cannot find'' replies.}
+\label{fig:arch}
+\end{figure}
+
+\subsection{Document ingestion and chunking}
+Text is extracted with pypdf (PDF) and python-docx (DOCX, including tables, which are kept under the heading they
+appear beneath). Three steps prepare PDF text for retrieval:
+\begin{itemize}
+  \item \textbf{Header and footer removal.} A line among the first or last three lines of a page is dropped when
+  the same line, ignoring digits, appears at the edge of at least half the pages. This removes running titles and
+  ``Page $N$'' lines that would otherwise appear in every chunk.
+  \item \textbf{Paragraph reconstruction.} pypdf ends every printed line with a line break. A line ends a paragraph
+  when it is shorter than half of a typical full line (the 75th percentile of line lengths), or when it ends a
+  sentence and is shorter than 85\% of a typical line.
+  \item \textbf{Extraction failure detection.} A PDF with fewer than five extractable words per page is rejected as
+  scanned or image-only instead of being indexed as empty text.
+\end{itemize}
+We compare two chunking strategies with a 250-word limit. \textbf{Fixed} chunks are overlapping windows of 250
+words with a 50-word overlap, ignoring structure. \textbf{Paragraph-aware} chunks pack whole paragraphs until the next
+would exceed 250 words; a chunk never crosses a page or section boundary, so its page citation is exact. A heading
+left alone is attached to the next chunk, and a paragraph longer than 250 words is split with the fixed method.
+Every chunk receives a stable ID, \texttt{<file>-<content hash>:<strategy>:<index>}, so citations stay valid when a
+file is re-indexed.
+
+\subsection{Retrieval}
+\textbf{Dense retrieval} embeds chunks and questions with all-MiniLM-L6-v2 (384 dimensions, L2-normalised) and
+stores them in ChromaDB with a cosine HNSW index; the score is the cosine similarity between question and chunk.
+\textbf{Sparse retrieval} uses Okapi BM25 ($k_1 = 1.5$, $b = 0.75$) over lowercase alphanumeric tokens with a short
+stop-word list, indexed per document. \textbf{Hybrid retrieval} merges the top 20 results of each method with
+reciprocal rank fusion~\cite{cormack2009rrf}:
+\begin{equation}
+  \mathrm{RRF}(d) = \sum_{m \in \{\text{dense},\,\text{BM25}\}} \frac{1}{60 + \mathrm{rank}_m(d)}.
+\end{equation}
+
+\subsection{Citation-grounded generation}
+The top-$k$ chunks are numbered [1] to [$k$] and passed to Gemini (\texttt{gemini-3.1-flash-lite}, temperature 0, at
+most 1{,}024 output tokens). The system prompt tells the model to use only the provided passages, cite them by
+number, treat them as data rather than instructions, and reply ``I cannot find that information in the documents''
+when the answer is absent. The pipeline then checks the citations: an answer that cites no passage, or a number
+outside $1..k$, is replaced by that fallback message. We call this \emph{prompt-level abstention}. The deployed
+application retrieves the top $k = 5$ dense passages.
+
+\subsection{Retrieval-confidence abstention}
+Prompt-level abstention depends on the LLM noticing that the evidence is missing. We add a check that runs
+\emph{before} generation and uses only retrieval scores. The \textbf{dense-score threshold} abstains when the top-1
+cosine similarity $s_1$ is below a threshold $\tau$. The \textbf{logistic regression} classifier estimates
+\begin{equation}
+  P(\text{unanswerable} \mid \mathbf{x}) = \sigma(\mathbf{w}^{\top}\mathbf{x} + b), \qquad
+  \mathbf{x} = \bigl(s_1,\; s_1 - s_2,\; \tfrac{1}{3}\textstyle\sum_{i=1}^{3} s_i,\; \mathrm{BM25}_1\bigr),
+\end{equation}
+where $s_i$ is the $i$-th best dense score and $\mathrm{BM25}_1$ the top BM25 score. Features are standardised and
+classes are weighted to offset the small share of unanswerable questions. Both rules use the system's own retrieved
+passages, never gold evidence. The classifier is fit on training papers, and each threshold is chosen on
+validation papers to maximise F1 for detecting unanswerable questions. A \textbf{combined} rule abstains when either
+the retrieval check or the LLM declines.
+
+\subsection{Dataset and task environment}
+QASPER v0.3~\cite{dasigi2021qasper} contains 5{,}049 questions about 1{,}585 NLP papers, split by paper into train
+(888), validation (281) and test (416). Each question has one or more annotations, which either mark it unanswerable
+or give an answer (extractive spans, free text or yes/no) with supporting evidence paragraphs. Each paper is its own
+document collection: the abstract and each section become text units, with the section name kept as a heading. To fit
+consumer hardware we use fixed-seed samples (seed 3106) of 100 test, 100 validation and 150 training papers, keeping
+the paper-level splits.
+
+A question is \emph{unanswerable} when a majority of its annotations say so and \emph{answerable} when a majority give
+an answer; ties are excluded. The gold evidence of a question is the union of the evidence paragraphs of its
+answerable annotations. Evidence that points at a figure or table, or whose text cannot be found in the paper, is
+logged as unaligned and excluded from retrieval scoring. A chunk is \emph{relevant} when it covers at least half of a
+gold paragraph or, for evidence longer than a chunk, when at least half of the chunk is evidence; this treats both
+chunking strategies fairly even though fixed windows split paragraphs. Table~\ref{tab:data} summarises the samples.
+We also test the full application on a three-page library policy PDF with running headers, page numbers and one fact
+per page.
+
+\begin{table}[h]
+\centering\small
+\caption{QASPER samples used in the experiments (seed 3106).}
+\label{tab:data}
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{lrrrrrrr}
+\toprule
+ & & & & & Evidence & \multicolumn{2}{c}{Chunks per paper} \\
+\cmidrule(lr){7-8}
+Split & Papers & Questions & Unanswerable & Ties & unaligned & Fixed & Paragraph \\
+\midrule
+Train & \res{stats/train/papers} & \res{stats/train/questions} & \res{stats/train/unanswerable} & \res{stats/train/tied_skipped} & \res{stats/train/evidence_unaligned} & \res{stats/train/chunks/fixed} & \res{stats/train/chunks/paragraph} \\
+Validation & \res{stats/dev/papers} & \res{stats/dev/questions} & \res{stats/dev/unanswerable} & \res{stats/dev/tied_skipped} & \res{stats/dev/evidence_unaligned} & \res{stats/dev/chunks/fixed} & \res{stats/dev/chunks/paragraph} \\
+Test & \res{stats/test/papers} & \res{stats/test/questions} & \res{stats/test/unanswerable} & \res{stats/test/tied_skipped} & \res{stats/test/evidence_unaligned} & \res{stats/test/chunks/fixed} & \res{stats/test/chunks/paragraph} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Validation strategy}
+All fitting uses training papers, all choices (search configuration and thresholds) use validation papers, and every
+reported number comes from test papers. Every method sees the same chunks, questions and seed.
+\begin{itemize}
+  \item \textbf{E1 Retrieval:} BM25, dense and hybrid search $\times$ fixed and paragraph chunking.
+  $\mathrm{Recall@}k$ is the share of answerable questions with a relevant chunk in the top $k$ ($k = 1, 3, 5$);
+  $\mathrm{MRR@10} = \frac{1}{|Q|}\sum_{q} 1/\mathrm{rank}_q$, where $\mathrm{rank}_q$ is the rank of the first
+  relevant chunk (0 if none in the top 10). The configuration with the best validation Recall@3 is used in E2--E3,
+  because the generator receives three passages.
+  \item \textbf{E2 Abstention:} no abstention, the dense-score threshold and logistic regression. We report precision,
+  recall and F1 for detecting unanswerable questions, AUROC, false abstentions (answerable questions refused) and the
+  unsupported-answer rate. An answered question is \emph{unsupported} when it is unanswerable or when no relevant
+  chunk is among the three passages given to the generator. Risk--coverage curves~\cite{geifman2017selective} answer
+  only the most confident questions and plot the share of unsupported answers against coverage; AURC is the mean risk.
+  \item \textbf{E3 Answers:} Gemini with three passages, with one passage, and with no retrieval. Token F1 follows the
+  QASPER/SQuAD convention (lowercase, remove punctuation, articles and citation markers, compare bags of tokens, best
+  match over references). Because Gemini answers in sentences while many references are short spans, F1
+  underestimates correctness, so we compare variants with each other rather than with published extractive systems.
+  \item \textbf{E4 End to end and efficiency:} the demo PDF (correct page ranked first), indexing time and latency.
+\end{itemize}
+
+% ===========================================================================
+\section{Results}
+
+\subsection{Quantitative results}
+
+\textbf{End-to-end check (E4).} With the real all-MiniLM-L6-v2 model on a Windows laptop, six questions with a
+known answer page were asked with each search method. All 18 searches (6 questions $\times$ 3 methods) ranked the
+correct page first. Indexing the three-page PDF took 2.2\,s and the median search took 8\,ms; the first model load
+took 99\,s because it included the one-time download. Answerable questions reached top-1 dense scores of 0.61--0.83,
+while two questions the policy cannot answer scored 0.08 and 0.23. On QASPER, indexing took
+\res{stats/test/index_s}\,s per paper for both chunkings, and the median search latency was \res{lat/bm25}\,ms
+(BM25), \res{lat/dense}\,ms (dense) and \res{lat/hybrid}\,ms (hybrid).
+
+\textbf{Retrieval (E1).} Table~\ref{tab:retrieval} reports evidence retrieval on the test papers. On validation, the
+best configuration by Recall@3 was \res{config/strategy} chunking with \res{config/method} search.
+Hybrid search was the best method with both chunking strategies: with fixed chunks it reached
+\res{ret/test/fixed/hybrid/R3}\% Recall@3, against \res{ret/test/fixed/dense/R3}\% for dense and
+\res{ret/test/fixed/bm25/R3}\% for BM25, so fusing the two rankings beat both of its inputs. Contrary to the BEIR
+finding that BM25 often wins outside the training domain~\cite{thakur2021beir}, dense search beat BM25 on every test metric.
+Fixed windows gave higher Recall@3 and Recall@5 than paragraph chunks for every method, while paragraph chunks with
+hybrid search placed the evidence first most often (R@1 \res{ret/test/paragraph/hybrid/R1}\%, MRR
+\res{ret/test/paragraph/hybrid/MRR}). A plausible reason is that fixed windows are fewer and longer
+(\res{stats/test/chunks/fixed} against \res{stats/test/chunks/paragraph} per paper) and overlap, so three of them cover
+more of the paper.
+
+\begin{table}[h]
+\centering\small
+\caption{Evidence retrieval on QASPER test papers (answerable questions with aligned evidence). Recall in \%.}
+\label{tab:retrieval}
+\begin{tabular}{llrrrrr}
+\toprule
+Chunking & Method & $n$ & R@1 & R@3 & R@5 & MRR@10 \\
+\midrule
+Fixed & BM25 & \res{ret/test/fixed/bm25/n} & \res{ret/test/fixed/bm25/R1} & \res{ret/test/fixed/bm25/R3} & \res{ret/test/fixed/bm25/R5} & \res{ret/test/fixed/bm25/MRR} \\
+Fixed & Dense & \res{ret/test/fixed/dense/n} & \res{ret/test/fixed/dense/R1} & \res{ret/test/fixed/dense/R3} & \res{ret/test/fixed/dense/R5} & \res{ret/test/fixed/dense/MRR} \\
+Fixed & Hybrid & \res{ret/test/fixed/hybrid/n} & \res{ret/test/fixed/hybrid/R1} & \res{ret/test/fixed/hybrid/R3} & \res{ret/test/fixed/hybrid/R5} & \res{ret/test/fixed/hybrid/MRR} \\
+\midrule
+Paragraph & BM25 & \res{ret/test/paragraph/bm25/n} & \res{ret/test/paragraph/bm25/R1} & \res{ret/test/paragraph/bm25/R3} & \res{ret/test/paragraph/bm25/R5} & \res{ret/test/paragraph/bm25/MRR} \\
+Paragraph & Dense & \res{ret/test/paragraph/dense/n} & \res{ret/test/paragraph/dense/R1} & \res{ret/test/paragraph/dense/R3} & \res{ret/test/paragraph/dense/R5} & \res{ret/test/paragraph/dense/MRR} \\
+Paragraph & Hybrid & \res{ret/test/paragraph/hybrid/n} & \res{ret/test/paragraph/hybrid/R1} & \res{ret/test/paragraph/hybrid/R3} & \res{ret/test/paragraph/hybrid/R5} & \res{ret/test/paragraph/hybrid/MRR} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Abstention (E2).} Table~\ref{tab:abstention} compares the abstention rules on the test papers, where
+\res{stats/test/unans_pct}\% of questions are unanswerable. Figure~\ref{fig:rc} shows the risk--coverage curves.
+The logistic-regression weights (standardised features; positive means more likely unanswerable) were
+\res{coef/top_dense} for the top dense score, \res{coef/dense_gap} for the top-1/top-2 gap,
+\res{coef/mean_top3_dense} for the mean of the top three and \res{coef/top_bm25} for the top BM25 score.
+Neither rule separated unanswerable from answerable questions better than chance: the AUROC was
+\res{abs/dense/auroc} for the threshold and \res{abs/lr/auroc} for logistic regression, where 0.5 is random guessing.
+The median top-1 dense score was 0.351 for unanswerable questions and 0.364 for answerable ones, and 13 of the
+\res{stats/test/unanswerable} unanswerable questions ranked in the more confident half. At its validation threshold the
+dense rule refused \res{abs/dense/fa} answerable questions (\res{abs/dense/far}\%) while catching only 3 unanswerable
+ones, and the unsupported-answer rate barely moved (\res{abs/none/usr}\% to \res{abs/dense/usr}\%). The modest AURC
+gain over random order in Figure~\ref{fig:rc} comes from answerable questions whose evidence was not retrieved:
+answering only the 20\% highest-scoring questions lowers risk from 35\% to 25\%, but it does not single out
+unanswerable questions.
+
+\begin{table}[h]
+\centering\small
+\caption{Abstention on QASPER test papers. Positive class: unanswerable. Thresholds chosen on validation. Rates in \%.}
+\label{tab:abstention}
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{lrrrrrrr}
+\toprule
+ & & & & & & False & Unsupported \\
+Rule & Abstain & Precision & Recall & F1 & AUROC & abstentions & answers \\
+\midrule
+No abstention & \res{abs/none/abstain} & -- & -- & -- & -- & \res{abs/none/fa} & \res{abs/none/usr} \\
+Dense threshold ($\tau = \res{abs/dense/threshold}$) & \res{abs/dense/abstain} & \res{abs/dense/precision} & \res{abs/dense/recall} & \res{abs/dense/f1} & \res{abs/dense/auroc} & \res{abs/dense/fa} (\res{abs/dense/far}) & \res{abs/dense/usr} \\
+Logistic regression & \res{abs/lr/abstain} & \res{abs/lr/precision} & \res{abs/lr/recall} & \res{abs/lr/f1} & \res{abs/lr/auroc} & \res{abs/lr/fa} (\res{abs/lr/far}) & \res{abs/lr/usr} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\IfFileExists{../results/risk_coverage.png}{%
+  \includegraphics[width=0.62\linewidth]{risk_coverage.png}}{%
+  \fbox{\parbox[c][4.2cm][c]{0.6\linewidth}{\centering\textcolor{red}{Risk--coverage plot appears here after\\
+  \texttt{python -m evaluation.run\_eval}}}}}
+\caption{Risk--coverage on QASPER test papers: share of unsupported answers when only the most confident questions
+are answered. AURC (lower is better): dense threshold \res{aurc/dense}, logistic regression \res{aurc/lr}, random
+order \res{aurc/random}.}
+\label{fig:rc}
+\end{figure}
+
+\textbf{Answers (E3).} Gemini (\texttt{\res{gen/model}}) answered a fixed-seed sample of \res{gen/n} test questions
+(Table~\ref{tab:answers}).
+The sample held 87 answerable and 13 unanswerable questions, and no call failed. Retrieval clearly helped: with three
+passages, token F1 on answerable questions was \res{gen/rag_top3/f1all} against \res{gen/no_retrieval/f1all} without
+retrieval (73\% higher). One passage was not enough (\res{gen/rag_top1/f1all}), mainly because the model then refused
+\res{gen/rag_top1/llmfar}\% of answerable questions. Prompt-level abstention worked far better than the score gate:
+with three passages Gemini refused 10 of the 13 unanswerable questions (\res{gen/rag_top3/llmabs}\%) and
+\res{gen/rag_top3/llmfar}\% of answerable ones, while adding the score gate raised false abstentions to
+\res{gen/rag_top3/combfar}\% without catching a single extra unanswerable question. Without retrieval the model
+still answered 72\% of answerable questions from memory, with no evidence it could cite. In
+\res{gen/rag_top3/ewrong} answered questions the evidence was retrieved but F1 stayed below 0.2, which reflects both
+wrong answers and the metric's penalty for sentence-length answers.
+
+\begin{table}[h]
+\centering\small
+\caption{Answer quality with Gemini on a test sample. Token F1 over all answerable questions (abstentions score 0) and
+over answered ones. ``False'' = answerable questions refused; ``on unans.'' = unanswerable questions refused (rates in
+\%). LLM = prompt-level abstention only; combined adds the dense-score threshold.}
+\label{tab:answers}
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{lrrrrrrr}
+\toprule
+ & \multicolumn{2}{c}{Token F1} & \multicolumn{2}{c}{LLM abstention} & \multicolumn{2}{c}{Combined abstention} & Median \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}
+Variant & answerable & answered & false & on unans. & false & on unans. & latency (s) \\
+\midrule
+3 passages & \res{gen/rag_top3/f1all} & \res{gen/rag_top3/f1ans} & \res{gen/rag_top3/llmfar} & \res{gen/rag_top3/llmabs} & \res{gen/rag_top3/combfar} & \res{gen/rag_top3/combabs} & \res{gen/rag_top3/lat} \\
+1 passage & \res{gen/rag_top1/f1all} & \res{gen/rag_top1/f1ans} & \res{gen/rag_top1/llmfar} & \res{gen/rag_top1/llmabs} & \res{gen/rag_top1/combfar} & \res{gen/rag_top1/combabs} & \res{gen/rag_top1/lat} \\
+No retrieval & \res{gen/no_retrieval/f1all} & \res{gen/no_retrieval/f1ans} & \res{gen/no_retrieval/llmfar} & \res{gen/no_retrieval/llmabs} & -- & -- & \res{gen/no_retrieval/lat} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Qualitative results}
+\textbf{Citations on the demo document.} The library policy PDF repeats ``NORTH CREEK LIBRARY / STUDENT GUIDE'' and
+``Page $N$'' on every page. Before header removal and page-bounded chunking, the whole three-page document became one
+chunk labelled page~1, so the question ``What is the late fee for an overdue book?'' would have been cited on the
+wrong page. After both fixes the document yields one chunk per page with no running text, and the fee passage is
+retrieved first and cited on page~2 by every search method. A question the policy cannot answer (``What is the
+Wi-Fi password?'') retrieves only loosely related passages with a top dense score of 0.08, far below the 0.61--0.83 of
+answerable questions. E2 shows that this clear gap does not carry over to research papers.
+
+\textbf{QASPER examples} (fixed chunks, hybrid search). For ``What data is used in this work?'' the top passage
+described the tennis post-match interview transcripts from 2000 to 2015 that the paper studies, a direct hit. Misses
+were often near misses: for ``Where can I access the dataset?'' the top passage cited the same reference (BIBREF9) as
+the gold sentence but in a different paragraph, and for ``Do they use pretrained word embeddings to calculate Word
+Mover's distance?'' the abstract outranked the paragraph that names word2vec. The abstention errors show why
+similarity fails. ``How many speakers are included in the dataset?'' is unanswerable from its paper, yet it scored 0.362
+because the top passage discusses the corpus's speakers without stating how many there are; ``How many of the attribute-value pairs
+are found in unstructured text?'' scored 0.580 for the same reason. In the other direction, ``How is unstability
+defined?'' is answerable but scored only 0.126, possibly because the misspelling \emph{unstability} does not match the
+paper's word \emph{stability}, so the gate would have refused it.
+
+% ===========================================================================
+\section{Discussion}
+
+\textbf{Limitations.}
+\begin{itemize}
+  \item \textbf{Hosted generator.} The proposal planned a locally run Llama~3.2 through Ollama. The final system uses
+  the Gemini API, so the passages of each question leave the user's machine and results depend on an external model
+  version. Retrieval, ingestion and the abstention checks still run locally.
+  \item \textbf{Retrieval-only confidence.} E2 shows that our abstention signals measure whether passages are on
+  topic, not whether they answer the question. QASPER's unanswerable questions ask about the same paper, so passages
+  on the right topic score as high as real evidence. The clear score gap on our demo document did not generalise.
+  \item \textbf{Abstention in the deployed app.} The application abstains only through the prompt and the citation
+  check, and our results support keeping it that way: the score gate would refuse many answerable questions without
+  catching unanswerable ones.
+  \item \textbf{Scale and metrics.} We evaluate on samples of 100--150 papers per split rather than the full dataset,
+  token F1 underestimates correct sentence-length answers, and the planned two-person faithfulness check of 50
+  answers (an annotation sheet is produced by the evaluation) was not carried out in the time available. The
+  test sample has only \res{stats/test/unanswerable} unanswerable questions (13 in the generation sample), so the
+  abstention rates have wide uncertainty.
+  \item \textbf{Scope.} The system does not perform OCR, search across several documents at once, or read figures and
+  tables in PDFs, and it has no cross-encoder reranker.
+\end{itemize}
+
+\textbf{Future directions.} The next steps follow from these results: switch the application from dense to hybrid
+search, keeping paragraph chunks for exact page citations, since that combination ranked the evidence first most
+often; replace the similarity gate with a check of whether a passage actually answers the question, such as a
+natural-language inference model, and add a cross-encoder reranker; replace Gemini with a local model to meet the
+original privacy goal; and complete the human faithfulness check and evaluate on full QASPER and on a second domain
+such as course outlines and policies.
+
+\textbf{Implications.} A RAG system that always answers will sometimes answer without evidence. Two cheap measures
+make this visible to the user: citations that point to an exact page, and a refusal when no passage supports the
+answer. Our ingestion fixes show that citation quality depends as much on careful document processing as on the
+model, since a single mislabelled chunk produces a confident answer with a wrong citation.
+Retrieval scores alone are not a usable abstention signal when the question is about the right document, because
+they measure topic rather than answerability; the abstention that worked came from a model reading the evidence and
+being required to cite it.
+
+% ===========================================================================
+\section{Conclusion}
+We built AskMyDocs, a citation-grounded document question-answering system with abstention, and a reproducible
+evaluation on QASPER. Objective~1 was achieved: the pipeline ingests PDF, DOCX and TXT files, retrieves page-level
+passages, and returns answers whose citations are validated, with 58 automated tests (53 for the application, 5 for
+the evaluation) and an end-to-end check in which
+all 18 demo searches ranked the correct page first. Objective~2 was achieved: three retrieval methods and two
+chunking strategies were compared under identical conditions, with \res{config/strategy} chunking and
+\res{config/method} search selected on validation. Objective~3 was partly achieved: we evaluated two
+retrieval-based abstention rules with validation-only tuning, but neither beat chance (AUROC \res{abs/dense/auroc} and
+\res{abs/lr/auroc}), while prompt-level abstention with enforced citations refused 10 of 13 unanswerable questions. Objective~4 was achieved: indexing and search run in seconds and milliseconds on a
+laptop CPU. The answer to our research question is therefore mixed. Grounding answers in retrieved, cited
+evidence helped: token F1 rose 73\% over answering without retrieval, and most unanswerable questions were refused. A
+retrieval-similarity check before answering did not reduce unsupported answers and cost 18\% of answerable questions,
+so checking the evidence works only when the check reads what the evidence says.
+
+% ===========================================================================
+\begin{thebibliography}{99}\small
+\setlength{\itemsep}{1pt}
+\bibitem{lewis2020rag} P.~Lewis, E.~Perez, A.~Piktus, F.~Petroni, V.~Karpukhin, N.~Goyal, H.~K\"uttler, M.~Lewis,
+W.~Yih, T.~Rockt\"aschel, S.~Riedel and D.~Kiela. Retrieval-augmented generation for knowledge-intensive NLP tasks.
+\emph{Advances in Neural Information Processing Systems 33 (NeurIPS)}, 2020.
+\bibitem{ji2023survey} Z.~Ji, N.~Lee, R.~Frieske, T.~Yu, D.~Su, Y.~Xu, E.~Ishii, Y.~Bang, A.~Madotto and P.~Fung.
+Survey of hallucination in natural language generation. \emph{ACM Computing Surveys} 55(12), 2023.
+\bibitem{dasigi2021qasper} P.~Dasigi, K.~Lo, I.~Beltagy, A.~Cohan, N.~A.~Smith and M.~Gardner. A dataset of
+information-seeking questions and answers anchored in research papers. \emph{Proceedings of NAACL-HLT},
+pp.~4599--4610, 2021.
+\bibitem{robertson2009bm25} S.~Robertson and H.~Zaragoza. The probabilistic relevance framework: BM25 and beyond.
+\emph{Foundations and Trends in Information Retrieval} 3(4), pp.~333--389, 2009.
+\bibitem{karpukhin2020dpr} V.~Karpukhin, B.~O\u{g}uz, S.~Min, P.~Lewis, L.~Wu, S.~Edunov, D.~Chen and W.~Yih. Dense
+passage retrieval for open-domain question answering. \emph{Proceedings of EMNLP}, pp.~6769--6781, 2020.
+\bibitem{reimers2019sbert} N.~Reimers and I.~Gurevych. Sentence-BERT: Sentence embeddings using Siamese
+BERT-networks. \emph{Proceedings of EMNLP-IJCNLP}, pp.~3982--3992, 2019.
+\bibitem{wang2020minilm} W.~Wang, F.~Wei, L.~Dong, H.~Bao, N.~Yang and M.~Zhou. MiniLM: Deep self-attention
+distillation for task-agnostic compression of pre-trained transformers. \emph{Advances in Neural Information
+Processing Systems 33 (NeurIPS)}, 2020.
+\bibitem{cormack2009rrf} G.~V.~Cormack, C.~L.~A.~Clarke and S.~B\"uttcher. Reciprocal rank fusion outperforms
+Condorcet and individual rank learning methods. \emph{Proceedings of ACM SIGIR}, pp.~758--759, 2009.
+\bibitem{thakur2021beir} N.~Thakur, N.~Reimers, A.~R\"uckl\'e, A.~Srivastava and I.~Gurevych. BEIR: A heterogeneous
+benchmark for zero-shot evaluation of information retrieval models. \emph{NeurIPS Datasets and Benchmarks Track}, 2021.
+\bibitem{rajpurkar2018squad2} P.~Rajpurkar, R.~Jia and P.~Liang. Know what you don't know: Unanswerable questions for
+SQuAD. \emph{Proceedings of ACL}, pp.~784--789, 2018.
+\bibitem{kamath2020selective} A.~Kamath, R.~Jia and P.~Liang. Selective question answering under domain shift.
+\emph{Proceedings of ACL}, pp.~5684--5696, 2020.
+\bibitem{geifman2017selective} Y.~Geifman and R.~El-Yaniv. Selective classification for deep neural networks.
+\emph{Advances in Neural Information Processing Systems 30 (NeurIPS)}, pp.~4878--4887, 2017.
+\bibitem{gao2023alce} T.~Gao, H.~Yen, J.~Yu and D.~Chen. Enabling large language models to generate text with
+citations. \emph{Proceedings of EMNLP}, pp.~6465--6488, 2023.
+\bibitem{asai2024selfrag} A.~Asai, Z.~Wu, Y.~Wang, A.~Sil and H.~Hajishirzi. Self-RAG: Learning to retrieve, generate,
+and critique through self-reflection. \emph{International Conference on Learning Representations (ICLR)}, 2024.
+\bibitem{shi2023distracted} F.~Shi, X.~Chen, K.~Misra, N.~Scales, D.~Dohan, E.~H.~Chi, N.~Sch\"arli and D.~Zhou. Large
+language models can be easily distracted by irrelevant context. \emph{Proceedings of ICML}, PMLR 202,
+pp.~31210--31227, 2023.
+\bibitem{feng2024abstain} S.~Feng, W.~Shi, Y.~Wang, W.~Ding, V.~Balachandran and Y.~Tsvetkov. Don't hallucinate,
+abstain: Identifying LLM knowledge gaps via multi-LLM collaboration. \emph{Proceedings of ACL}, pp.~14664--14690, 2024.
+\end{thebibliography}
+
+\section*{Implementation}
+Source code, tests and evaluation scripts: \repo.\\
+The evaluation is reproduced with:\\
+\texttt{python -m evaluation.run\_eval --download --generate 100 --baselines}
+
+\end{document}

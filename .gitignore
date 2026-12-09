@@ -4,3 +4,8 @@ __pycache__/
 .pytest_cache
 .chroma/
 .chat_history/
+data/
+report/*.aux
+report/*.log
+report/*.out
+report/*.pdf
